@@ -13,9 +13,13 @@ await build({
   format: "esm",
   target: "node20",
   packages: "external",
+  define: { __YUNA_PACKAGED__: "true" },
   sourcemap: false,
   banner: { js: 'import "dotenv/config";' },
 });
+fs.copyFileSync("database/schema.sql", "dist-agent/schema.sql");
+// The installed bundle is not nested under the repository's package.json.
+fs.writeFileSync("dist-agent/package.json", JSON.stringify({ type: "module" }));
 
 const binaries = path.resolve("src-tauri/binaries");
 fs.mkdirSync(binaries, { recursive: true });

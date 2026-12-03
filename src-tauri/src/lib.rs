@@ -1,4 +1,10 @@
-use std::{path::PathBuf, process::{Child, Command}, sync::Mutex};
+use std::{
+    io::{BufRead, BufReader},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
+    time::{Duration, Instant},
+};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
@@ -10,7 +16,8 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 const PORT: u16 = 47821;
 
 struct Agent {
-    child: Mutex<Option<Child>>,
+    child: Mutex<Option<ManagedChild>>,
+    stopping: AtomicBool,
     token: String,
     status: Mutex<String>,
 }
@@ -32,10 +39,50 @@ fn get_agent_status(state: tauri::State<Agent>) -> String {
     state.status.lock().unwrap().clone()
 }
 
-fn spawn_agent(token: &str, root: &PathBuf, packaged: bool, resource_dir: Option<&PathBuf>) -> Option<Child> {
+struct ManagedChild {
+    process: Child,
+    ready: Arc<AtomicBool>,
+    started: Instant,
+}
+
+impl ManagedChild {
+    fn stop(&mut self) {
+        if self.process.kill().is_ok() {
+            let _ = self.process.wait();
+        }
+    }
+}
+
+fn managed_spawn(cmd: &mut Command) -> std::io::Result<ManagedChild> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let mut process = cmd
+        .env("YUNA_SUPERVISED", "1")
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let stdout = process.stdout.take().expect("piped helper stdout");
+    let ready = Arc::new(AtomicBool::new(false));
+    let ready_signal = Arc::clone(&ready);
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line == "YUNA_SIDECAR_READY" {
+                ready_signal.store(true, Ordering::Release);
+            } else {
+                println!("{line}");
+            }
+        }
+    });
+    Ok(ManagedChild { process, ready, started: Instant::now() })
+}
+
+fn spawn_agent(token: &str, root: &Path, packaged: bool, resource_dir: Option<&Path>) -> Option<ManagedChild> {
     if packaged {
         let candidates = [
             resource_dir.map(|p| p.join("binaries/yuna-agent")),
+            resource_dir.map(|p| p.join("binaries/yuna-agent.exe")),
             resource_dir.map(|p| p.join("yuna-agent")),
             resource_dir.map(|p| p.join("yuna-agent.exe")),
         ];
@@ -44,11 +91,11 @@ fn spawn_agent(token: &str, root: &PathBuf, packaged: bool, resource_dir: Option
                 let server = resource_dir
                     .map(|p| p.join("dist-agent/server.js"))
                     .filter(|p| p.exists())
-                    .or_else(|| resource_dir.map(|p| p.join("server.js")));
+                    .or_else(|| resource_dir.map(|p| p.join("server.js")).filter(|p| p.is_file()));
                 if let Some(server) = server {
                     let mut cmd = Command::new(candidate);
                     cmd.arg(server).current_dir(resource_dir.unwrap_or(root)).env("YUNA_TOKEN", token).env("YUNA_PORT", PORT.to_string());
-                    if let Ok(child) = cmd.spawn() { return Some(child); }
+                    if let Ok(child) = managed_spawn(&mut cmd) { return Some(child); }
                 }
             }
         }
@@ -56,18 +103,59 @@ fn spawn_agent(token: &str, root: &PathBuf, packaged: bool, resource_dir: Option
     }
     let root = std::env::var("YUNA_ROOT")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| root.clone());
+        .unwrap_or_else(|_| root.to_path_buf());
     let mut cmd = Command::new("node");
     cmd.current_dir(&root)
         .args(["--import", "tsx", "agent/server.ts"])
         .env("YUNA_TOKEN", token)
         .env("YUNA_PORT", PORT.to_string());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    managed_spawn(&mut cmd)
+        .map_err(|e| eprintln!("failed to start Yuna agent: {e}"))
+        .ok()
+}
+
+fn supervise_agent(handle: tauri::AppHandle, root: PathBuf, resource_dir: Option<PathBuf>) {
+    const INITIAL_DELAY: Duration = Duration::from_secs(1);
+    const MAX_DELAY: Duration = Duration::from_secs(30);
+    const START_TIMEOUT: Duration = Duration::from_secs(15);
+    const STABLE_TIME: Duration = Duration::from_secs(30);
+    let mut retry_delay = INITIAL_DELAY;
+    let mut retry_at = Instant::now();
+
+    while let Some(agent) = handle.try_state::<Agent>() {
+        {
+            let mut child = agent.child.lock().unwrap();
+            if agent.stopping.load(Ordering::Acquire) {
+                break;
+            }
+            if let Some(current) = child.as_mut() {
+                let running = matches!(current.process.try_wait(), Ok(None));
+                let ready = current.ready.load(Ordering::Acquire);
+                if running && ready {
+                    *agent.status.lock().unwrap() = "healthy".to_string();
+                    if current.started.elapsed() >= STABLE_TIME {
+                        retry_delay = INITIAL_DELAY;
+                    }
+                } else if !running || current.started.elapsed() >= START_TIMEOUT {
+                    current.stop();
+                    *child = None;
+                    *agent.status.lock().unwrap() = "crashed".to_string();
+                    retry_at = Instant::now() + retry_delay;
+                    retry_delay = (retry_delay * 2).min(MAX_DELAY);
+                }
+            } else if Instant::now() >= retry_at {
+                *child = spawn_agent(&agent.token, &root, !cfg!(debug_assertions), resource_dir.as_deref());
+                if child.is_some() {
+                    *agent.status.lock().unwrap() = "starting".to_string();
+                } else {
+                    *agent.status.lock().unwrap() = "crashed".to_string();
+                    retry_at = Instant::now() + retry_delay;
+                    retry_delay = (retry_delay * 2).min(MAX_DELAY);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
     }
-    cmd.spawn().map_err(|e| eprintln!("failed to start Yuna agent: {e}")).ok()
 }
 
 pub fn run() {
@@ -94,43 +182,13 @@ pub fn run() {
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
             let resource_dir = app.path().resource_dir().ok();
-            // YUNA_NO_SPAWN=1 lets you run `npm run dev:agent` yourself (token must match: set YUNA_TOKEN).
-            let child = if std::env::var("YUNA_NO_SPAWN").is_ok() { None } else {
-                spawn_agent(&token, &root, !cfg!(debug_assertions), resource_dir.as_ref())
-            };
-            let initial_status = if std::env::var("YUNA_NO_SPAWN").is_ok() { "external".to_string() } else if child.is_some() { "healthy".to_string() } else { "crashed".to_string() };
-            app.manage(Agent { child: Mutex::new(child), token, status: Mutex::new(initial_status) });
-
-            if std::env::var("YUNA_NO_SPAWN").is_err() {
-                let handle = app.handle().clone();
-                let monitor_root = root.clone();
-                let monitor_resources = resource_dir.clone();
-                std::thread::spawn(move || {
-                    let mut delay_secs = 1u64;
-                    loop {
-                        std::thread::sleep(std::time::Duration::from_secs(2));
-                        if let Some(agent) = handle.try_state::<Agent>() {
-                            let mut restart = false;
-                            if let Some(child) = agent.child.lock().unwrap().as_mut() {
-                                if let Ok(Some(_)) = child.try_wait() { restart = true; }
-                            }
-                            if restart {
-                                *agent.status.lock().unwrap() = "crashed".to_string();
-                                std::thread::sleep(std::time::Duration::from_secs(delay_secs));
-                                let replacement = spawn_agent(&agent.token, &monitor_root, !cfg!(debug_assertions), monitor_resources.as_ref());
-                                if replacement.is_some() {
-                                    *agent.child.lock().unwrap() = replacement;
-                                    *agent.status.lock().unwrap() = "healthy".to_string();
-                                    delay_secs = 1;
-                                } else {
-                                    *agent.status.lock().unwrap() = "crashed".to_string();
-                                    delay_secs = (delay_secs * 2).min(30);
-                                }
-                            }
-                        }
-                    }
-                });
-            }
+            let external = std::env::var("YUNA_NO_SPAWN").is_ok();
+            app.manage(Agent {
+                child: Mutex::new(None),
+                stopping: AtomicBool::new(false),
+                token,
+                status: Mutex::new((if external { "external" } else { "starting" }).to_string()),
+            });
 
             let voice = MenuItem::with_id(app, "voice", "Start voice", true, None::<&str>)?;
             let chat = MenuItem::with_id(app, "chat", "Open chat", true, None::<&str>)?;
@@ -156,6 +214,10 @@ pub fn run() {
 
             app.global_shortcut().register(Shortcut::new(Some(Modifiers::CONTROL), Code::Space))?;
             app.global_shortcut().register(Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space))?;
+            if !external {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || supervise_agent(handle, root, resource_dir));
+            }
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -164,8 +226,9 @@ pub fn run() {
     app.run(|handle, event| {
         if let RunEvent::Exit = event {
             if let Some(a) = handle.try_state::<Agent>() {
+                a.stopping.store(true, Ordering::Release);
                 if let Some(mut c) = a.child.lock().unwrap().take() {
-                    let _ = c.kill();
+                    c.stop();
                 }
             }
         }
