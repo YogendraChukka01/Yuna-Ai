@@ -24,5 +24,13 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo check --manifest-path src-tauri/Cargo.toml
+      - run: npm ci
+      - run: npm run build:ui
+      - run: npm run build:agent
+      - run: node scripts/smoke-agent.mjs
+      - run: cargo check --locked --manifest-path src-tauri/Cargo.toml

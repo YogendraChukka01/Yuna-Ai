@@ -108,7 +108,10 @@ wss.on("connection", (ws) => {
   });
 });
 
-server.listen(PORT, "127.0.0.1", () => log("INFO", `Yuna agent listening on 127.0.0.1:${PORT} (data: ${DATA_DIR})`));
+server.listen(PORT, "127.0.0.1", () => {
+  log("INFO", `Yuna agent listening on 127.0.0.1:${PORT} (data: ${DATA_DIR})`);
+  if (process.env.YUNA_SUPERVISED === "1") console.log("YUNA_SIDECAR_READY");
+});
 const shutdown = async () => {
   TOKEN = "";
   runtime.stopAll();

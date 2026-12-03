@@ -5,7 +5,15 @@ import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { DEFAULT_SETTINGS, type Settings, type TaskSession } from "./types";
 
+declare const __YUNA_PACKAGED__: boolean;
+
 const here = path.dirname(fileURLToPath(import.meta.url));
+const schemaPath = path.resolve(
+  here,
+  typeof __YUNA_PACKAGED__ !== "undefined" && __YUNA_PACKAGED__
+    ? "schema.sql"
+    : "../../database/schema.sql",
+);
 const now = () => new Date().toISOString();
 
 export class Store {
@@ -17,7 +25,7 @@ export class Store {
     this.db = new Database(dbPath);
     this.db.pragma("journal_mode = WAL");
     this.db.pragma("foreign_keys = OFF");
-    this.db.exec(fs.readFileSync(path.resolve(here, "../../database/schema.sql"), "utf8"));
+    this.db.exec(fs.readFileSync(schemaPath, "utf8"));
     this.migrateForeignKeys();
     this.db.pragma("foreign_keys = ON");
   }
